@@ -3,8 +3,6 @@
 //! พิกัดทุกค่าเป็นพิกเซลจริงบน virtual desktop ของ Windows
 //! "along" คือแกนที่ขนานกับขอบร่วม, "perp" คือแกนที่ตั้งฉากกับขอบร่วม
 
-use serde::{Deserialize, Serialize};
-
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rect {
     pub l: i32,
@@ -52,15 +50,6 @@ pub struct Mon {
     pub primary: bool,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
-pub enum Mode {
-    /// ขอบชนขอบ คำนวณจากสัดส่วนความละเอียด
-    #[default]
-    Resolution,
-    /// ใช้ขนาดจริงจาก EDID
-    Physical,
-}
-
 /// ขอบร่วมหนึ่งคู่ `a` คือจอซ้าย (หรือบน), `b` คือจอขวา (หรือล่าง)
 /// จุด pa[i] บนจอ a อยู่ระดับเดียวกับ pb[i] บนจอ b ที่เหลือเป็นเส้นตรงผ่านสองจุดนี้
 #[derive(Clone, Debug)]
@@ -105,8 +94,20 @@ impl Link {
     }
 }
 
-/// หาขอบร่วมทั้งหมดและคำนวณตำแหน่งอัตโนมัติ
-pub fn auto_links(mons: &[Mon], mode: Mode) -> Vec<Link> {
+/// ขีดไม้บรรทัด: ลำดับขีด และตำแหน่งบนจอ a กับจอ b ที่ควรอยู่ระดับเดียวกัน
+/// ระยะห่าง 1 ซม. จริง ถ้าไม่รู้ขนาดจอใช้ทุก 50 px
+pub fn ruler(mons: &[Mon], l: &Link) -> Vec<(i32, [f64; 2])> {
+    let (a, b) = (&mons[l.a], &mons[l.b]);
+    let (alo, ahi) = a.r.along(l.side_by_side);
+    let (blo, bhi) = b.r.along(l.side_by_side);
+    let step = a.mm.map_or(50.0, |mm| (ahi - alo) / if l.side_by_side { mm.1 } else { mm.0 } * 10.0);
+    let (lo, hi) = (alo.min(l.map(1, blo)), ahi.max(l.map(1, bhi)));
+    let n = ((hi - lo) / step).min(2000.0) as i32;
+    (0..=n).map(|i| (i, lo + i as f64 * step)).map(|(i, p)| (i, [p, l.map(0, p)])).collect()
+}
+
+/// หาขอบร่วมทั้งหมดและคำนวณตำแหน่งเริ่มต้นจากขนาดจริงของจอ
+pub fn auto_links(mons: &[Mon]) -> Vec<Link> {
     let mut out = Vec::new();
     for sbs in [true, false] {
         let mut pairs = Vec::new();
@@ -145,7 +146,7 @@ pub fn auto_links(mons: &[Mon], mode: Mode) -> Vec<Link> {
             };
             let ls = uniq(&mut group.iter().map(|g| g.0));
             let rs = uniq(&mut group.iter().map(|g| g.1));
-            link_group(mons, sbs, &ls, &rs, mode, &mut out);
+            link_group(mons, sbs, &ls, &rs, &mut out);
         }
     }
     out.sort_by_key(|l| (l.a, l.b, l.side_by_side));
@@ -153,16 +154,21 @@ pub fn auto_links(mons: &[Mon], mode: Mode) -> Vec<Link> {
 }
 
 /// วางจอสองฝั่งของขอบลงบน "แกนกลาง" เดียวกัน แล้วเชื่อมจอที่ช่วงซ้อนกัน
-fn link_group(mons: &[Mon], sbs: bool, ls: &[usize], rs: &[usize], mode: Mode, out: &mut Vec<Link>) {
-    let px = |i: usize| mons[i].r.along(sbs);
-    let span = |v: &[usize]| {
-        v.iter().map(|&i| px(i)).fold((f64::MAX, f64::MIN), |s, p| (s.0.min(p.0), s.1.max(p.1)))
-    };
-    let (sl, sr) = (span(ls), span(rs));
+fn link_group(mons: &[Mon], sbs: bool, ls: &[usize], rs: &[usize], out: &mut Vec<Link>) {
+    if let Some(s) = physical_spans(mons, sbs, ls, rs) {
+        let v = overlaps(mons, sbs, ls, rs, &s);
+        // ทุกจอต้องมีทางข้ามและจูนได้ ถ้าขนาดจริงทำให้จอไหนหลุดออกไปให้ใช้ตำแหน่งใน Windows
+        if ls.iter().all(|&i| v.iter().any(|l| l.a == i)) && rs.iter().all(|&i| v.iter().any(|l| l.b == i)) {
+            out.extend(v);
+            return;
+        }
+    }
+    let px = |v: &[usize]| v.iter().map(|&i| mons[i].r.along(sbs)).collect();
+    out.extend(overlaps(mons, sbs, ls, rs, &(px(ls), px(rs))));
+}
 
-    let physical = if mode == Mode::Physical { physical_spans(mons, sbs, ls, rs, sl, sr) } else { None };
-    let (cl, cr) = physical.unwrap_or_else(|| resolution_spans(&px, ls, rs, sl, sr));
-
+fn overlaps(mons: &[Mon], sbs: bool, ls: &[usize], rs: &[usize], (cl, cr): &Spans) -> Vec<Link> {
+    let mut out = Vec::new();
     for (x, &a) in ls.iter().enumerate() {
         for (y, &b) in rs.iter().enumerate() {
             let (ca, cb) = (cl[x], cr[y]);
@@ -170,55 +176,28 @@ fn link_group(mons: &[Mon], sbs: bool, ls: &[usize], rs: &[usize], mode: Mode, o
             if hi - lo <= 1e-6 * (ca.1 - ca.0) {
                 continue;
             }
-            let back = |c: (f64, f64), p: (f64, f64)| {
+            let back = |c: (f64, f64), i: usize| {
+                let p = mons[i].r.along(sbs);
                 [lo, hi].map(|v| lerp_map([c.0, c.1], [p.0, p.1], v))
             };
-            let (pa, pb) = (back(ca, px(a)), back(cb, px(b)));
+            let (pa, pb) = (back(ca, a), back(cb, b));
             // ช่วงซ้อนเล็กกว่า 1 พิกเซลเป็นแค่เศษปัดเลข
             if pa[1] - pa[0] >= 1.0 && pb[1] - pb[0] >= 1.0 {
                 out.push(Link { a, b, side_by_side: sbs, pa, pb, tuned: false });
             }
         }
     }
+    out
 }
 
 type Spans = (Vec<(f64, f64)>, Vec<(f64, f64)>);
 
-fn resolution_spans(px: &dyn Fn(usize) -> (f64, f64), ls: &[usize], rs: &[usize], sl: (f64, f64), sr: (f64, f64)) -> Spans {
-    if ls.len() == 1 && rs.len() == 1 {
-        // จอเดียวชนจอเดียว: เต็มขอบชนเต็มขอบ
-        // ยกเว้นวางเยื้องกันจนโผล่คนละด้าน = ผู้ใช้ตั้งใจวางเยื้อง ให้คงระยะเยื้องไว้
-        let (len_l, len_r) = (sl.1 - sl.0, sr.1 - sr.0);
-        let (top, bot) = (sr.0 - sl.0, sr.1 - sl.1);
-        let mut o = if top > 0.0 && bot > 0.0 {
-            bot / len_r
-        } else if top < 0.0 && bot < 0.0 {
-            top / len_r
-        } else {
-            0.0
-        };
-        if len_l != len_r && o.abs() < 0.03 {
-            o = 0.0;
-        }
-        return (vec![(0.0, 1.0)], vec![(o, o + 1.0)]);
-    }
-    if ls.len() == rs.len() {
-        let v: Vec<_> = (0..ls.len()).map(|k| (k as f64, k as f64 + 1.0)).collect();
-        return (v.clone(), v);
-    }
-    // จอเดียวที่สั้นกว่าและอยู่กลางหลายจอ เช่น 1 จอวางคร่อม 2 จอ: ยึดตำแหน่งที่จัดไว้ใน Windows
-    let within = |s: (f64, f64), o: (f64, f64)| s.0 >= o.0 && s.1 <= o.1;
-    if (ls.len() == 1 && within(sl, sr)) || (rs.len() == 1 && within(sr, sl)) {
-        return (ls.iter().map(|&i| px(i)).collect(), rs.iter().map(|&i| px(i)).collect());
-    }
-    let norm = |v: &[usize], s: (f64, f64)| {
-        v.iter().map(|&i| ((px(i).0 - s.0) / (s.1 - s.0), (px(i).1 - s.0) / (s.1 - s.0))).collect()
-    };
-    (norm(ls, sl), norm(rs, sr))
-}
-
 /// ใช้ขนาดมิลลิเมตรจริง คืน None ถ้ามีจอที่ไม่รู้ขนาด
-fn physical_spans(mons: &[Mon], sbs: bool, ls: &[usize], rs: &[usize], sl: (f64, f64), sr: (f64, f64)) -> Option<Spans> {
+fn physical_spans(mons: &[Mon], sbs: bool, ls: &[usize], rs: &[usize]) -> Option<Spans> {
+    let span = |v: &[usize]| {
+        v.iter().map(|&i| mons[i].r.along(sbs)).fold((f64::MAX, f64::MIN), |s, p| (s.0.min(p.0), s.1.max(p.1)))
+    };
+    let (sl, sr) = (span(ls), span(rs));
     let stack = |v: &[usize]| -> Option<Vec<(f64, f64)>> {
         let mut at = 0.0;
         v.iter()
@@ -347,72 +326,60 @@ mod tests {
         }
     }
     fn eng(mons: &[Mon]) -> Engine {
-        Engine::new(mons, &auto_links(mons, Mode::Resolution))
+        Engine::new(mons, &auto_links(mons))
+    }
+
+    /// จอพร้อมขนาดจริงเป็นมิลลิเมตร
+    fn mm(l: i32, t: i32, w: i32, h: i32, a: f64, b: f64) -> Mon {
+        Mon { mm: Some((a, b)), ..m(l, t, w, h) }
     }
 
     #[test]
-    fn side_by_side_edges_meet() {
-        // 4K ซ้าย, 1080p ขวาชิดบน: มุมบนตรงมุมบน มุมล่างตรงมุมล่าง
-        let e = eng(&[m(0, 0, 3840, 2160), m(3840, 0, 1920, 1080)]);
+    fn same_physical_size_edges_meet() {
+        // ขนาดจริงเท่ากัน ความละเอียดต่างกัน: ปลายขอบตรงกันพอดี
+        let e = eng(&[mm(0, 0, 3840, 2160, 597., 336.), mm(3840, 0, 1920, 1080, 597., 336.)]);
         assert_eq!(e.step((3839, 0), (3840, 0)), Some((3840, 0)));
         assert_eq!(e.step((3839, 2159), (3840, 2159)), Some((3840, 1079)));
-        assert_eq!(e.step((3839, 1080), (3845, 1080)), Some((3845, 540)));
-        assert_eq!(e.step((3840, 1079), (3839, 1079)), Some((3839, 2159)));
         assert_eq!(e.step((3840, 540), (3830, 540)), Some((3830, 1081)));
     }
 
     #[test]
     fn stacked_and_negative_coordinates() {
-        let e = eng(&[m(-300, -1440, 2560, 1440), m(0, 0, 1920, 1080)]);
-        assert_eq!(e.step((-300, -1), (-300, 2)), Some((0, 2)));
-        assert_eq!(e.step((2259, -1), (2259, 0)), Some((1919, 0)));
-        assert_eq!(e.step((960, 0), (960, -5)), Some((980, -5)));
+        // ชิดซ้าย จอบนกว้างจริงเท่าจอล่าง
+        let e = eng(&[mm(-300, -1440, 2560, 1440, 600., 340.), mm(-300, 0, 1920, 1080, 600., 340.)]);
+        assert_eq!(e.step((-300, -1), (-300, 2)), Some((-300, 2)));
+        assert_eq!(e.step((2259, -1), (2259, 0)), Some((1619, 0)));
     }
 
     #[test]
-    fn portrait_beside_ultrawide() {
-        let e = eng(&[m(0, 0, 3440, 1440), m(3440, -101, 1080, 1920)]);
-        assert_eq!(e.step((3439, 0), (3441, 0)), Some((3441, -101)));
-        assert_eq!(e.step((3439, 1439), (3441, 1439)), Some((3441, 1818)));
-        // บริเวณที่ Windows ปกติจะติดมุม ต้องข้ามได้
-        assert_eq!(e.step((3440, 1800), (3438, 1800)).unwrap().0, 3438);
-        assert!(e.step((3440, -100), (3438, -100)).is_some());
+    fn unknown_size_keeps_windows_position() {
+        // ไม่รู้ขนาดจริง: ห้ามเดาจากความละเอียด ใช้ตำแหน่งที่จัดไว้ใน Windows
+        let e = eng(&[m(0, 0, 3840, 2160), mm(3840, 0, 1920, 1080, 531., 299.)]);
+        assert_eq!(e.step((3839, 700), (3840, 700)), Some((3840, 700)));
+        // เลยปลายจอเล็ก: ไม่ติด ไปปลายที่ใกล้สุด
+        assert_eq!(e.step((3839, 2000), (3840, 2000)), Some((3840, 1079)));
     }
 
     #[test]
-    fn one_beside_two_stacked() {
-        // จอเดียวสูงกว่าสองจอรวมกัน: แบ่งขอบเต็มความยาวให้สองจอตามสัดส่วน
-        let e = eng(&[m(0, 0, 3840, 2160), m(3840, 0, 1280, 720), m(3840, 720, 1280, 1080)]);
-        // ซ้ายกับขวาบน, ซ้ายกับขวาล่าง, ขวาบนกับขวาล่าง
-        assert_eq!(e.links.len(), 3);
-        // ครบทุกพิกเซล: ต่อเนื่องและไม่ถอยหลัง
-        let ys: Vec<i32> = (0..2160).map(|y| e.step((3839, y), (3840, y)).unwrap().1).collect();
-        assert_eq!((ys[0], ys[2159]), (0, 1799));
-        assert!(ys.windows(2).all(|w| w[1] == w[0] || w[1] == w[0] + 1));
-        // จอเดียวเตี้ยกว่าสองจอรวมกัน: ยึดตำแหน่งที่จัดไว้ใน Windows
-        let e = eng(&[m(0, 0, 2560, 1440), m(2560, 0, 1280, 720), m(2560, 720, 1280, 1080)]);
-        assert_eq!(e.step((2559, 1000), (2560, 1000)), Some((2560, 1000)));
-        assert_eq!(e.step((2560, 1799), (2559, 1799)), Some((2559, 1439)));
+    fn every_monitor_stays_reachable() {
+        // ขนาดจริงทำให้จอล่างขวาหลุดจากขอบจอซ้าย ต้องถอยไปใช้ตำแหน่งใน Windows
+        let mons = [mm(0, 0, 3840, 2160, 300., 170.), mm(3840, 0, 1920, 1080, 600., 340.), mm(3840, 1080, 1920, 1000, 600., 340.)];
+        let l = auto_links(&mons);
+        assert!(l.iter().any(|l| (l.a, l.b) == (0, 2)));
+        assert_eq!(eng(&mons).step((3839, 1500), (3840, 1500)), Some((3840, 1500)));
     }
 
     #[test]
-    fn single_centered_under_two_keeps_position() {
-        let e = eng(&[m(0, 0, 1920, 1080), m(1920, 0, 1920, 1080), m(960, 1080, 1920, 1080)]);
-        assert_eq!(e.step((960, 1080), (960, 1079)), Some((960, 1079)));
-        assert_eq!(e.step((2500, 1080), (2500, 1079)), Some((2500, 1079)));
-    }
-
-    #[test]
-    fn grid_pairs_in_order() {
-        let e = eng(&[m(0, 0, 2560, 1440), m(640, 1440, 1920, 1080), m(2560, 0, 1920, 1080), m(2560, 1080, 1920, 1080)]);
-        assert_eq!(e.step((2559, 1439), (2560, 1439)), Some((2560, 1079)));
-        assert_eq!(e.step((2559, 1440), (2560, 1440)), Some((2560, 1080)));
-    }
-
-    #[test]
-    fn equal_monitors_keep_deliberate_offset() {
-        let e = eng(&[m(0, 0, 1920, 1080), m(1920, 300, 1920, 1080)]);
-        assert_eq!(e.step((1919, 700), (1920, 700)), Some((1920, 700)));
+    fn ruler_marks_agree_on_both_monitors() {
+        let mons = [mm(0, 0, 3840, 2160, 597., 336.), mm(3840, 1080, 1920, 1080, 531., 299.)];
+        let l = auto_links(&mons).remove(0);
+        let v = ruler(&mons, &l);
+        assert_eq!(v.len(), 34);
+        for w in v.windows(2) {
+            // 1 ซม. เท่ากันจริงบนทั้งสองจอ
+            assert!((w[1].1[0] - w[0].1[0] - 2160. / 33.6).abs() < 1e-6);
+            assert!((w[1].1[1] - w[0].1[1] - 1080. / 29.9).abs() < 1e-6);
+        }
     }
 
     #[test]
@@ -440,14 +407,14 @@ mod tests {
     }
 
     #[test]
-    fn physical_mode_uses_mm() {
+    fn crossing_uses_mm() {
         // 4K 27" สูง 336 มม. ข้าง 1080p 24" สูง 299 มม. ชิดล่าง
         let mut a = m(0, 0, 3840, 2160);
         let mut b = m(3840, 1080, 1920, 1080);
         a.mm = Some((597.0, 336.0));
         b.mm = Some((531.0, 299.0));
         let mons = [a, b];
-        let e = Engine::new(&mons, &auto_links(&mons, Mode::Physical));
+        let e = Engine::new(&mons, &auto_links(&mons));
         assert_eq!(e.step((3839, 2159), (3840, 2159)).unwrap().1, 2159);
         // สูงจากล่าง 100 มม. = 643px บน 4K = 361px บน 1080p
         let y = e.step((3839, 2160 - 643), (3840, 2160 - 643)).unwrap().1;
@@ -459,7 +426,7 @@ mod tests {
     #[test]
     fn inset_keeps_mapping() {
         let mons = [m(0, 0, 3440, 1440), m(3440, -101, 1080, 1920)];
-        let mut l = auto_links(&mons, Mode::Resolution).remove(0);
+        let mut l = auto_links(&mons).remove(0);
         let before = [0.0, 700.0, 1439.0].map(|p| l.map(0, p));
         l.inset(&mons);
         for (p, b) in [0.0, 700.0, 1439.0].into_iter().zip(before) {
@@ -470,7 +437,7 @@ mod tests {
     #[test]
     fn two_point_tuning_hits_both_points() {
         let mons = [m(0, 0, 3440, 1440), m(3440, -101, 1080, 1920)];
-        let mut l = auto_links(&mons, Mode::Resolution).remove(0);
+        let mut l = auto_links(&mons).remove(0);
         l.pa = [200.5, 1200.5];
         l.pb = [350.5, 1400.5];
         let e = Engine::new(&mons, &[l]);

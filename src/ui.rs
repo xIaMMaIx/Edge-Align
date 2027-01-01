@@ -1,7 +1,7 @@
 //! หน้าต่างหลัก ไอคอนที่ถาด และแถบลากจูนที่ขอบจอจริง
 
 use crate::config::{self, Config};
-use crate::geom::{Engine, Link, Mode, Mon, Rect};
+use crate::geom::{Engine, Link, Mon, Rect};
 use crate::gfx::{Al, Gfx, R, Surface, r};
 use crate::hook::Hook;
 use crate::monitors;
@@ -45,10 +45,12 @@ pub struct Options {
 #[derive(Clone, Copy, PartialEq, Debug)]
 enum Act {
     Toggle,
-    Mode(Mode),
     Autostart,
     ClearAll,
     Tune(usize),
+    /// เปิดไม้บรรทัดบนจอจริงจากปุ่มในหน้าหลัก
+    Ruler,
+    Next,
     Save,
     Cancel,
     Auto,
@@ -90,8 +92,6 @@ struct App {
     tune: Option<Tuning>,
     autostart: bool,
     note: Option<String>,
-    /// บอกผู้ใช้แล้วว่าแอปย้ายไปอยู่ที่ถาด
-    told: bool,
 }
 
 thread_local! {
@@ -200,7 +200,6 @@ pub fn run(opt: Options) -> Result<()> {
             tune: None,
             autostart: config::autostart(),
             note: None,
-            told: false,
         };
         app.refresh();
         app.tray(NIM_ADD);
@@ -216,6 +215,8 @@ pub fn run(opt: Options) -> Result<()> {
             DispatchMessageW(&msg);
         }
         with(|a| a.tray(NIM_DELETE));
+        // คืน Direct2D ก่อนเธรดจบ ถ้าปล่อยให้ thread_local คืนเองตอนปิดเธรด โปรแกรมจะล่ม
+        drop(APP.take());
         Ok(())
     }
 }
@@ -239,12 +240,6 @@ fn hide_to_tray(hwnd: HWND) {
     unsafe {
         let _ = ShowWindow(hwnd, SW_HIDE);
     }
-    with(|a| {
-        if !a.told {
-            a.told = true;
-            a.tray_balloon();
-        }
-    });
 }
 
 fn xy(lp: LPARAM) -> (i32, i32) {
@@ -476,11 +471,6 @@ impl App {
                 self.push();
                 self.tray(NIM_MODIFY);
             }
-            Act::Mode(m) => {
-                self.cfg.mode = m;
-                self.save();
-                self.relink();
-            }
             Act::Autostart => {
                 config::set_autostart(!self.autostart);
                 self.autostart = config::autostart();
@@ -491,6 +481,18 @@ impl App {
                 self.relink();
             }
             Act::Tune(i) => self.begin_tune(i),
+            Act::Ruler => {
+                if !self.links.is_empty() {
+                    self.begin_tune(0);
+                }
+            }
+            Act::Next => {
+                let next = self.tune.as_ref().map_or(0, |t| t.link + 1);
+                self.end_tune(true);
+                if !self.links.is_empty() {
+                    self.begin_tune(next % self.links.len());
+                }
+            }
             Act::Save => self.end_tune(true),
             Act::Cancel => self.end_tune(false),
             Act::Auto => self.reset_tune(),
@@ -514,22 +516,6 @@ impl App {
                 n.hIcon = LoadIconW(Some(m.into()), PCWSTR(1 as _)).unwrap_or_default();
             }
             let _ = Shell_NotifyIconW(op, &n);
-        }
-    }
-
-    fn tray_balloon(&self) {
-        let mut n = NOTIFYICONDATAW {
-            cbSize: size_of::<NOTIFYICONDATAW>() as u32,
-            hWnd: self.hwnd,
-            uID: 1,
-            uFlags: NIF_INFO,
-            dwInfoFlags: NIIF_INFO,
-            ..Default::default()
-        };
-        wide_into(&mut n.szInfoTitle, "EdgeAlign ยังทำงานอยู่");
-        wide_into(&mut n.szInfo, "คลิกไอคอนที่ถาดระบบเพื่อเปิดหน้าต่าง หรือคลิกขวาเพื่อออก");
-        unsafe {
-            let _ = Shell_NotifyIconW(NIM_MODIFY, &n);
         }
     }
 
@@ -632,7 +618,7 @@ impl App {
     fn reset_tune(&mut self) {
         let Some(t) = &mut self.tune else { return };
         let old = &self.links[t.link];
-        let auto = crate::geom::auto_links(&self.mons, self.cfg.mode)
+        let auto = crate::geom::auto_links(&self.mons)
             .into_iter()
             .find(|l| (l.a, l.b, l.side_by_side) == (old.a, old.b, old.side_by_side));
         if let Some(mut l) = auto {
@@ -864,19 +850,17 @@ impl App {
     }
 
     fn draw_footer(&self, s: &Surface, hits: &mut Vec<(R, Act)>) {
-        s.text("คำนวณอัตโนมัติจาก", r(28.0, 470.0, 160.0, 36.0), 14.0, true, Al::Left, TEXT);
-        for (i, (m, label)) in [(Mode::Resolution, "ความละเอียดจอ"), (Mode::Physical, "ขนาดจอจริง")].into_iter().enumerate() {
-            let b = r(188.0 + i as f32 * 148.0, 470.0, 140.0, 36.0);
-            self.button(s, hits, b, label, Act::Mode(m), self.cfg.mode == m);
+        if !self.links.is_empty() {
+            self.button(s, hits, r(28.0, 468.0, 270.0, 40.0), "แสดงไม้บรรทัดบนจอจริง", Act::Ruler, true);
+            s.text("หรือกดปุ่มวงกลมบนขอบจอที่ต้องการในผัง", r(314.0, 468.0, 558.0, 40.0), 14.0, false, Al::Left, DIM);
         }
-        let known = self.mons.iter().all(|m| m.mm.is_some());
-        let help = match self.cfg.mode {
-            Mode::Resolution => "เทียบสัดส่วนพิกเซลให้ปลายขอบของสองจอตรงกัน",
-            Mode::Physical if known => "รักษาระดับจริงบนโต๊ะ โดยใช้ขนาดที่จอแจ้งมา เหมาะกับจอที่สูงต่างกันมาก",
-            Mode::Physical => "บางจอไม่แจ้งขนาดจริง ขอบของจอนั้นจะใช้ความละเอียดแทน",
+        let known = self.links.iter().all(|l| l.tuned || (self.mons[l.a].mm.is_some() && self.mons[l.b].mm.is_some()));
+        let help = if known {
+            "ค่าเริ่มต้นมาจากขนาดจริงที่จอแจ้งมา ถ้าขีดเลขเดียวกันบนสองจอยังไม่ตรงกัน ให้ลากหมุดปรับ"
+        } else {
+            "บางจอไม่แจ้งขนาดจริง ขอบของจอนั้นยังใช้ตำแหน่งเดิมของ Windows ให้เปิดไม้บรรทัดแล้วลากหมุดปรับ"
         };
-        s.text(help, r(28.0, 510.0, 844.0, 26.0), 13.0, false, Al::Left, DIM);
-        s.text("อยากให้ตรงกว่านี้ กดปุ่มวงกลมบนขอบจอในผัง แล้วลากหมุดเทียบกันบนจอจริง", r(28.0, 536.0, 844.0, 26.0), 13.0, false, Al::Left, DIM);
+        s.text(help, r(28.0, 520.0, 844.0, 26.0), 13.0, false, Al::Left, DIM);
 
         // ช่องเลือกเปิดพร้อม Windows
         let c = r(28.0, 588.0, 20.0, 20.0);
@@ -899,7 +883,7 @@ impl App {
         let l = &self.links[t.link];
         let dir = if l.side_by_side { "ความสูง" } else { "แนวซ้ายขวา" };
         s.text(
-            &format!("ลากหมุดหมายเลขเดียวกันบนสองจอ ให้อยู่{dir}ตรงกันเมื่อมองจากที่นั่งจริง"),
+            &format!("ลากหมุดจนขีดเลขเดียวกันบนสองจออยู่{dir}ตรงกัน เมื่อมองจากที่นั่งจริง"),
             r(28.0, 464.0, 844.0, 28.0),
             15.0,
             true,
@@ -930,6 +914,10 @@ impl App {
         );
         self.button(s, hits, r(28.0, 580.0, 150.0, 40.0), "บันทึก (Enter)", Act::Save, true);
         self.button(s, hits, r(190.0, 580.0, 150.0, 40.0), "ยกเลิก (Esc)", Act::Cancel, false);
+        if self.links.len() > 1 {
+            let label = format!("บันทึกแล้วไปขอบถัดไป ({}/{})", t.link + 1, self.links.len());
+            self.button(s, hits, r(352.0, 580.0, 270.0, 40.0), &label, Act::Next, false);
+        }
         self.button(s, hits, r(692.0, 580.0, 180.0, 40.0), "กลับเป็นค่าอัตโนมัติ", Act::Auto, false);
     }
 
@@ -970,18 +958,27 @@ impl App {
         };
         let pins = [l.pa, l.pb][side].map(|p| (p - origin) as f32);
 
-        // พื้นที่ระหว่างหมุดและไม้บรรทัดทุก 50 px
+        // พื้นที่ระหว่างหมุด
         let (p, q) = (at(pins[0], thick), at(pins[1], 0.0));
         s.fill(r(p.0.min(q.0), p.1.min(q.1), (p.0 - q.0).abs(), (p.1 - q.1).abs()), 0.0, CARD, 1.0);
-        for i in 0..=(len as i32 / 50) {
-            let u = i as f32 * 50.0 + 0.5;
-            s.line(at(u, 0.0), at(u, if i % 2 == 0 { 22.0 } else { 12.0 } * k), DIM, 0.6, 1.0);
+        // ไม้บรรทัด: ขีดลำดับเดียวกันบนสองจอคือระดับที่เมาส์จะข้ามถึงกัน
+        for (i, p) in crate::geom::ruler(&self.mons, l) {
+            let u = (p[side] - origin) as f32;
+            if u < 0.0 || u > len {
+                continue;
+            }
+            if i % 5 != 0 {
+                s.line(at(u, 0.0), at(u, 14.0 * k), TEXT, 0.6, 1.0);
+                continue;
+            }
+            s.line(at(u, 0.0), at(u, 30.0 * k), TEXT, 1.0, 2.0);
+            s.line(at(u, 30.0 * k), at(u, thick), TEXT, 0.25, 1.0);
+            let c = at(u, 42.0 * k);
+            // ตัวเลขอยู่ข้างเส้น ไม่ทับเส้น
+            let b = if sbs { r(c.0 - 16.0 * k, c.1, 32.0 * k, 20.0 * k) } else { r(c.0 + 2.0 * k, c.1 - 10.0 * k, 32.0 * k, 20.0 * k) };
+            s.text(&i.to_string(), b, 14.0 * k, true, Al::Center, TEXT);
         }
         s.line(at(0.0, 1.5 * k), at(len, 1.5 * k), BLUE, 1.0, 3.0 * k);
-
-        let mid = (pins[0] + pins[1]) / 2.0;
-        let hint = if sbs { r(14.0 * k, mid - 60.0 * k, w - 28.0 * k, 120.0 * k) } else { r(mid - 130.0 * k, h / 2.0 - 40.0 * k, 260.0 * k, 80.0 * k) };
-        s.text("ลากหมุดเลขเดียวกันบนสองจอให้ตรงกัน", hint, 14.0 * k, false, Al::Center, DIM);
 
         for pin in 0..2 {
             let u = pins[pin];

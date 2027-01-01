@@ -1,6 +1,6 @@
 //! ค่าที่ผู้ใช้ตั้ง เก็บที่ %APPDATA%\EdgeAlign\config.json และค่าเปิดพร้อม Windows
 
-use crate::geom::{Link, Mode, Mon, auto_links};
+use crate::geom::{Link, Mon, auto_links};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use windows::Win32::Foundation::ERROR_SUCCESS;
@@ -23,13 +23,12 @@ pub struct Tune {
 #[serde(default)]
 pub struct Config {
     pub enabled: bool,
-    pub mode: Mode,
     pub tunes: Vec<Tune>,
 }
 
 impl Default for Config {
     fn default() -> Self {
-        Self { enabled: true, mode: Mode::Resolution, tunes: Vec::new() }
+        Self { enabled: true, tunes: Vec::new() }
     }
 }
 
@@ -66,7 +65,7 @@ impl Config {
     /// ขอบร่วมทั้งหมด: ค่าอัตโนมัติ แล้วทับด้วยค่าที่จูนไว้
     pub fn links(&self, mons: &[Mon]) -> Vec<Link> {
         let key = layout_key(mons);
-        let mut links = auto_links(mons, self.mode);
+        let mut links = auto_links(mons);
         for l in &mut links {
             let found = self.tunes.iter().find(|t| {
                 t.layout == key && t.side_by_side == l.side_by_side && t.a == mons[l.a].id && t.b == mons[l.b].id
