@@ -99,3 +99,7 @@ cargo test
 | `build.rs` | ฝังไอคอนและ manifest ลงในไฟล์ .exe |
 
 เปิดด้วย `--demo` เพื่อดูหน้าต่างกับจอสมมติ 4 จอ โดยไม่แตะเมาส์จริง
+
+## License
+
+[MIT](LICENSE)
