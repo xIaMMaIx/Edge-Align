@@ -20,20 +20,9 @@ Windows 10 หรือ 11 แบบ 64 บิต
 
 ## ติดตั้ง
 
-ต้อง build จากซอร์สโค้ด โดยมีสองอย่างนี้ในเครื่องก่อน
+ดาวน์โหลด `EdgeAlign.exe` จาก[หน้า release ล่าสุด](https://github.com/xIaMMaIx/Edge-Align/releases/latest) แล้วเปิดใช้ได้เลย ไม่ต้องติดตั้ง
 
-- [Rust](https://rustup.rs)
-- Visual Studio Build Tools ที่เลือก "Desktop development with C++"
-
-จากนั้นรัน
-
-```powershell
-git clone https://github.com/xIaMMaIx/Edge-Align.git
-cd Edge-Align
-cargo build --release
-```
-
-จะได้ไฟล์ `target\release\edgealign.exe` ไฟล์เดียว ย้ายไปไว้ที่ไหนก็ได้แล้วเปิดใช้ได้เลย
+ไฟล์ยังไม่ได้เซ็นลายเซ็นดิจิทัล Windows SmartScreen อาจเตือนตอนเปิดครั้งแรก
 
 ## วิธีใช้
 
@@ -74,9 +63,30 @@ cargo build --release
 
 ## สำหรับนักพัฒนา
 
+### Build จากซอร์สโค้ด
+
+ต้องมีสองอย่างนี้ในเครื่องก่อน
+
+- [Rust](https://rustup.rs)
+- Visual Studio Build Tools ที่เลือก "Desktop development with C++"
+
+จากนั้นรัน
+
+```powershell
+git clone https://github.com/xIaMMaIx/Edge-Align.git
+cd Edge-Align
+cargo build --release
+```
+
+จะได้ไฟล์ `target\release\edgealign.exe` ไฟล์เดียว ย้ายไปไว้ที่ไหนก็ได้แล้วเปิดใช้ได้เลย
+
+### รันเทสต์
+
 ```powershell
 cargo test
 ```
+
+### โครงสร้างโค้ด
 
 | ไฟล์ | หน้าที่ |
 |---|---|
